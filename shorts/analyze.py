@@ -11,7 +11,13 @@ from . import config, media, styles
 
 MIN_SCORE = 7.0      # poarta de calitate: sub acest scor un moment nu se transformă în clip (doar momente virale de top)
 
-MODELS = ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.0-flash"]
+MODELS = [          # ordonate după stabilitate observată (3.8-flash/3.5-flash-lite dau des 503/504 la cerere mare)
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
 _UPLOAD_CACHE = os.path.join(config.CACHE_DIR, "uploads.json")
 
 
@@ -28,25 +34,28 @@ def _save_cache(c: dict):
         json.dump(c, f, indent=2)
 
 
-def _upload(client, video_path: str, log, stop):
-    key = media.video_key(video_path)
+def _upload(client, video_path: str, log, stop, start: float = 0.0, length: float = None):
+    """Încarcă (cu cache) proxy-ul unei BUCĂȚI din video."""
+    length = length or media.probe(video_path)["duration"]
+    key = f"{media.video_key(video_path)}_{int(start)}"
     cache = _load_cache()
     if key in cache:
         try:
             f = client.files.get(name=cache[key])
             if f.state.name == "ACTIVE":
-                log("Video deja încărcat în Gemini – refolosit (fără re-upload).")
+                log("Bucata e deja încărcată în Gemini – refolosită.")
                 return f
         except Exception:
             pass
-    proxy = media.make_proxy(video_path, log)
+    log(f"Se creează proxy-ul 480p pentru {media.fmt_mmss(start)}–{media.fmt_mmss(start + length)}...")
+    proxy = media.make_proxy_chunk(video_path, start, length, log, stop)
     log(f"Se încarcă proxy-ul ({os.path.getsize(proxy) / 1e6:.0f} MB) în Gemini...")
     f = client.files.upload(file=proxy)
     while f.state.name == "PROCESSING":
         if stop():
             raise InterruptedError("Oprit de utilizator.")
         log("Procesare pe serverele Google...")
-        time.sleep(8)
+        time.sleep(6)
         f = client.files.get(name=f.name)
     if f.state.name != "ACTIVE":
         raise RuntimeError(f"Fișierul a ajuns în starea {f.state.name}")
@@ -55,39 +64,74 @@ def _upload(client, video_path: str, log, stop):
     return f
 
 
-def _pick_model(client) -> str:
-    for m in MODELS:
-        try:
-            client.models.generate_content(model=m, contents="ok")
-            return m
-        except Exception:
-            continue
-    return MODELS[1]
+def _pick_model(client, log=None) -> str:
+    """Returnează modelul primar activ fără apeluri 'dummy' care ar consuma cota zilnică."""
+    return MODELS[0]
+
+
+def _get_retry_delay(error_msg: str, default: int = 35) -> int:
+    m = re.search(r"retry(?:Delay)?['\"]?:\s*['\"]?(\d+)", error_msg)
+    if m:
+        return min(int(m.group(1)) + 2, 75)
+    m = re.search(r"retry in (\d+(?:\.\d+)?)s", error_msg)
+    if m:
+        return min(int(float(m.group(1))) + 2, 75)
+    return default
 
 
 def _generate(client, model, video_file, prompt, log, stop):
-    delay = 20
-    for attempt in range(5):
-        if stop():
-            raise InterruptedError("Oprit de utilizator.")
-        try:
-            return client.models.generate_content(
-                model=model,
-                contents=[video_file, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.5,
-                    media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
-                ),
-            )
-        except Exception as e:
-            msg = str(e)
-            if any(c in msg for c in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")) and attempt < 4:
-                log(f"Gemini a refuzat temporar cererea (limită/încărcare). Reîncerc în {delay}s...")
-                time.sleep(delay)
-                delay *= 2
-                continue
-            raise
+    models_to_try = [model] + [m for m in MODELS if m != model]
+    last_err = None
+
+    for current_model in models_to_try:
+        for attempt in range(4):
+            if stop():
+                raise InterruptedError("Oprit de utilizator.")
+            try:
+                return client.models.generate_content(
+                    model=current_model,
+                    contents=([video_file, prompt] if video_file is not None else [prompt]),
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.5,
+                        http_options=(types.HttpOptions(timeout=60000) if video_file is None else None),
+                        media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,
+                    ),
+                )
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+
+                # 1. Model retras sau inexistent (404)
+                if "404" in msg or "NOT_FOUND" in msg:
+                    log(f"Modelul {current_model} nu mai este disponibil (404). Trec la următorul...")
+                    break
+
+                # 2. Cota zilnică a fost depășită (reîncercarea nu are sens în aceeași zi)
+                if "PerDay" in msg or "per day" in msg or "requests per day" in msg:
+                    log(f"Cota zilnică pentru {current_model} este epuizată. Trec la următorul model...")
+                    break
+
+                # 2b. Model supraîncărcat / timeout (504): nu pierde timp, treci direct la următorul model
+                if any(c in msg for c in ("504", "503", "DEADLINE", "UNAVAILABLE")) or "timed out" in msg.lower():
+                    log(f"Modelul {current_model} nu răspunde (503/504/timeout). Trec la următorul model...")
+                    break
+
+                # 3. Limită temporară de debit (tokens/minut pe Free Tier) sau 503 încărcare server
+                if any(c in msg for c in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")) and attempt < 2:
+                    wait_sec = _get_retry_delay(msg, default=25 * (attempt + 1))
+                    log(f"Gemini ({current_model}) limită temporară de debit (tokens/min). Aștept {wait_sec}s...")
+                    for _ in range(wait_sec):
+                        if stop():
+                            raise InterruptedError("Oprit de utilizator.")
+                        time.sleep(1)
+                    continue
+
+                log(f"Modelul {current_model} a eșuat. Trec la următorul model...")
+                break
+
+    if last_err:
+        raise last_err
 
 
 def _extract_json(text: str):
@@ -145,6 +189,7 @@ def _validate(moment: dict, video_dur: float):
             "climax_pop": re.sub(r"[^A-Za-z0-9!?' ]", "", str(moment.get("climax_pop", ""))).strip()[:14].upper(),
             "climax_time": climax_t,
             "archetype": str(moment.get("archetype", "")).strip()[:40],
+            "evidence": str(moment.get("evidence", "")).strip(),
             "score": float(moment.get("score", 10) or 0),
         }
     except Exception:
@@ -167,68 +212,133 @@ def _build_prompt(n: int, game: str, requirements: str, used: list, context: str
     count = f"up to {n}" if requirements else f"exactly {n}"
     styles_list = "\n".join(f"  * {a}" for a in styles.ARCHETYPES)
     return f"""
-You are a top YouTube Shorts editor. Watch this {game} gameplay video (PS5 footage) and select the {n} BEST moments
-for viral vertical shorts (chaotic, funny, impressive, cinematic or beautiful).{extra}
+You are an elite YouTube Shorts editor and scriptwriter (think top gaming creators: 10M+ views per short).
+Watch this {game} gameplay video and select the {n} BEST moments for viral vertical shorts.{extra}
 
-FRAME-PERFECT TIMECODES & VISUAL PRECISION:
-- Look at the TOP-LEFT corner of the video: a running visual timecode [HH:MM:SS.mmm] is permanently burned into every frame.
-- ALWAYS read and use these EXACT visual numbers for start and end times to eliminate any sync drift!
-- Editorial In/Out Rules:
-  * In-Point: Segment 1 MUST start right on the action trigger (the exact frame a vehicle accelerates, a jump is launched, or chaos starts). ZERO seconds of boring walking, sitting in cars, or navigating menus.
-  * Cut the fluff: Use jump-cuts between key beats. Do not show long straight driving or empty travel.
-  * Payoff & Climax: The final segment must clearly show the apex payoff and cut ~0.5s after the outcome resolves.
-  * "climax_time": Specify the exact visual timecode of the single most explosive or funny moment for the 1.2s opening teaser.
+WHAT MAKES A MOMENT WORTH PICKING (rank ruthlessly, score honestly):
+- Something VISUALLY surprising happens within 2 seconds of the start: a crash, explosion, absurd physics, near-miss,
+  stunt, glitch, funny NPC reaction, jaw-dropping view or sudden escalation. A viewer who sees only the first 2 seconds
+  must already want to see the rest.
+- A clear setup -> escalation -> payoff arc that is understandable WITHOUT sound. One idea per short.
+- Reject: menus, maps, loading, walking/driving with nothing happening, repeated similar moments, anything needing prior context.
 
-VOICEOVER STYLE – this is read by a TTS voice, so the text itself must carry the energy:
-- Intense, punchy and dramatic like a hyped YouTuber, but with a NATURAL spoken rhythm (it will NOT be sped up).
-- AGGRESSIVE & NATURAL HOOK (First 2 seconds):
-  * The script MUST open with a loud, natural EXCLAMATION followed by an immediate high-stakes hook!
-  * Exclamation examples: "WAIT!", "WHAT?!", "HOLD UP!", "BRO, LOOK AT THIS!", "NO WAY!", "ARE YOU KIDDING ME?!", "STOP SCROLLING!", "OH MY GOD!"
-  * Immediately follow with an intense, natural reaction directly about what happens on screen.
-    e.g.: "WAIT! Did he really just try that in broad daylight?!",
-          "NO WAY! Watch what happens to this helicopter in three seconds!",
-          "BRO, STOP! This might be the most illegal stunt in {game} history!"
-- Use short sentences (3-10 words), exclamation marks, rhetorical questions, ALL-CAPS on 1-2 key words per script for
-  emphasis, and natural reactions like "Wait, what?!", "Are you kidding me?!", "No way!".
-- Build tension in the body (what is happening, what goes wrong), then a big payoff/punchline sentence.
-- Describe ONLY what actually happens in the chosen segments. The voiceover must match the footage.
-- Length: about {config.WORDS_PER_SEC:.1f} words per second of the total length of the segments you choose (a 30 s edit
-  = ~84 words). The script must fill the whole clip so there is never silence at the end.
-- Do NOT add any call-to-action like "follow", "like" or "subscribe" – it is appended automatically afterwards.
-- No emojis, no hashtags, no stage directions, plain spoken sentences only.
-- "hook_text" is the on-screen hook: 2-4 aggressive words in CAPS (e.g. "THIS IS INSANE", "NO WAY!", "WATCH THIS").
+FRAME-PERFECT TIMECODES:
+- A running timecode [HH:MM:SS.mmm] is burned into the TOP-LEFT of every frame. Read start/end ONLY from those numbers.
+- Segment 1 starts on the exact action trigger (not before). Use jump-cuts to skip dead time. Total length of all segments
+  of one moment: {config.MIN_CLIP_SEC}-{config.MAX_CLIP_SEC} s (ideal 20-35 s). The last segment ends ~0.5 s after the outcome resolves.
+- "climax_time": timecode (MM:SS.s) of the single most explosive instant (used for a 1.2 s teaser at second 0).
 
-POP-UPS & RETENTION (Visual pacing across the video):
-- "pop_text": 1-2 word opening exclamation in CAPS popping at second 0 (e.g. WAIT!, NO WAY?!, WHAT?!, LOOK!)
-- "mid_pop": 2-3 word mid-tension exclamation popping around cut 1 or midway (e.g. WATCH THIS!, HOLD ON!, HERE IT COMES!, OH NO!)
-- "climax_pop": 1-2 word payoff exclamation popping at the climax impact (e.g. INSANE!, BOOM!, HOW?!, UNREAL!, PERFECT!)
-- "climax_time": exact timestamp (MM:SS) of the single most crazy, funny or explosive peak moment within your chosen segments (used for the 1.2s retention teaser at second 0)
+THE VOICEOVER (read by a TTS voice; the words must carry ALL the energy):
+1. HOOK (first sentence, max 8 words, rooted in what the viewer sees in the first seconds). Use ONE of these devices and vary it:
+   a) Pattern interrupt: "WAIT! He did NOT just do that!"  b) Curiosity gap: "This is the dumbest way to die in {game}."
+   c) Stakes/promise: "Watch what this bus does in three seconds."  d) Bold claim: "This is the most illegal thing I have ever done."
+   e) Direct challenge: "Bet you can't guess what happens next."
+   Never open with "In this video", "Hey guys", "So", "Today" or a description of the scene like "A car is driving".
+2. BODY: short punchy sentences (3-9 words), mixed with 1-2 rhetorical questions. Present tense, concrete visible details
+   (colors, vehicles, objects, who does what), a mini-escalation with a ticking-clock feel ("Three. Two. One."), ALL CAPS on at most
+   2 key words per script. Make a specific, funny or surprising observation – no filler like "this is crazy" or "so intense" repeated.
+3. PAYOFF (last sentence before the automatic call-to-action): the punchline that lands exactly on the climax.
+   Land the punchline, then stop. A 2-4 word button is welcome ("Worth it.", "Zero regrets.").
+4. LENGTH: about {config.WORDS_PER_SEC:.1f} words per second of the total segment length MINUS 9 words (the CTA is appended
+   automatically). A 30 s edit = ~75 words. Never leave silence at the end, never run past the footage.
+5. Describe ONLY what truly happens on screen in the chosen segments. Never invent events, people, dialogue or outcomes.
+6. Plain spoken text: no emojis, hashtags, stage directions, parentheses, quotes or call-to-action words (follow/like/subscribe).
+7. Avoid clichés: "buckle up", "hold onto your seats", "you won't believe", "insane" (max once), "chaos ensues".
 
-NARRATIVE VARIETY – the clips of one batch must NOT feel templated. Give every moment a DIFFERENT narrative style from this
-list (cycle through them, never use the same style twice in a row) and write the hook, the pacing and the ending in that
-style, with different wording every time:
+NARRATIVE VARIETY – a batch must not feel templated. Give every moment a DIFFERENT style from this list (never the same
+style twice in a row) and different wording/structure each time:
 {styles_list}
-Never reuse the same sentences, jokes or sentence structure across moments.
 
-QUALITY: give each moment an honest "score" from 1 to 10 for originality and entertainment value (10 = unmissable,
-5 = filler). Only return moments you would genuinely post on your own channel – prefer fewer, better moments. Sub-7 moments are rejected.
+ON-SCREEN TEXT & POPS:
+- "hook_text": 2-4 CAPS words, a curiosity gap or promise (e.g. "HE ACTUALLY DID IT", "WATCH THE BUS", "WORST PARKING EVER") – never a generic "THIS IS INSANE".
+- "pop_text" (1-2 words, second 0), "mid_pop" (2-3 words, mid tension), "climax_pop" (1-2 words, at the peak) – CAPS, relevant to the specific moment.
+
+METADATA: "title" max 60 chars, curiosity-driven and TRUE to the footage (no lying clickbait), no hashtags in the title;
+"description" 1-2 sentences with real context; "tags": 8-12 relevant lowercase keywords (game name, vehicle/activity, "shorts", "gaming").
+
+SCORING: "score" 1-10 for how likely this is to hold viewers to the end (10 = unmissable). Sub-7 moments are rejected, so prefer fewer, better moments.
 
 Return ONLY a JSON array with {count} objects:
-[{{"title": "catchy YouTube title (max 80 chars)",
-   "hook_text": "2-4 WORD ON-SCREEN HOOK IN CAPS",
-   "pop_text": "1-2 word natural exclamation popping at second 0 (e.g. WAIT!, NO WAY?!)",
-   "mid_pop": "2-3 word mid-tension pop (e.g. WATCH THIS!, HOLD ON!)",
-   "climax_pop": "1-2 word climax pop (e.g. INSANE!, BOOM!)",
-   "climax_time": "MM:SS timestamp of the peak moment",
-   "archetype": "the NARRATIVE STYLE name you used (one of the list above)",
+[{{"title": "...",
+   "hook_text": "2-4 WORD CAPS HOOK",
+   "pop_text": "WAIT!",
+   "mid_pop": "WATCH THIS!",
+   "climax_pop": "BOOM!",
+   "climax_time": "MM:SS.s",
+   "archetype": "the NARRATIVE STYLE name you used",
    "score": 8,
-   "description": "1-2 sentence description with real context about what happens",
-   "tags": ["gta6", "shorts", "..."],
+   "description": "...",
+   "tags": ["..."],
    "matches_request": true,
-   "evidence": "one short sentence describing what is visible on screen that matches the requested theme (empty if no theme requested)",
-   "segments": [{{"start": "MM:SS", "end": "MM:SS"}}],
+   "evidence": "one concrete sentence: what is visible on screen at the key moments (also used to fact-check the script)",
+   "segments": [{{"start": "MM:SS.s", "end": "MM:SS.s"}}],
    "voiceover_script": "..."}}]
 """
+
+
+def _word_budget(moment: dict) -> int:
+    total = sum(b - a for a, b in moment["segments"])
+    return max(25, int(config.WORDS_PER_SEC * total) - 9)
+
+
+def _trim_to_budget(script: str, budget: int) -> str:
+    """Dacă scriptul depășește bugetul de cuvinte, elimină propoziții din mijloc (păstrează hook-ul și payoff-ul)."""
+    sents = [x for x in re.split(r"(?<=[.!?])\s+", script.strip()) if x]
+    count = lambda ss: sum(len(x.split()) for x in ss)
+    while count(sents) > budget * 1.15 and len(sents) > 3:
+        sents.pop(len(sents) // 2)
+    return " ".join(sents)
+
+
+def polish_scripts(client, model, moments: list, game: str, context: str, log, stop) -> list:
+    """A doua trecere (doar text, ieftină – un singur apel pentru tot lotul): rescrie hook-ul și voiceover-ul
+    pentru impact maxim, păstrând strict faptele din 'evidence'. La orice eroare păstrează scriptul original."""
+    if not moments:
+        return moments
+    items = [{"id": i, "title": m["title"], "archetype": m.get("archetype", ""), "what_is_on_screen": m.get("evidence", "")
+              or m.get("description", ""), "seconds": round(sum(b - a for a, b in m["segments"]), 1),
+              "word_budget": _word_budget(m), "draft_hook_text": m["hook_text"], "draft_script": m["voiceover_script"]}
+             for i, m in enumerate(moments)]
+    prompt = f"""
+You are a ruthless script doctor for viral {game} YouTube Shorts voiceovers (read by a TTS voice).
+Rewrite each draft so it is dramatically stronger, using ONLY the facts in "what_is_on_screen" and the draft
+(never invent events). Rules:
+- Sentence 1 = a scroll-stopping hook of max 8 words (pattern interrupt, curiosity gap, stakes or bold claim). Never start with
+  "In this", "So", "Hey", "Today", "Watch as" or a flat scene description.
+- Then short punchy sentences (3-9 words), concrete visible details, escalating tension, 1-2 rhetorical questions, ALL CAPS on max 2 words.
+- Last sentence = the punchline that lands on the climax (optionally a 2-4 word button after it). No call-to-action, no emojis, no hashtags.
+- Keep the narrative style named in "archetype". Different wording and structure for every item.
+- Stay within the word_budget (+-10%). Remove filler ("crazy", "insane", "buckle up", "you won't believe").
+- "hook_text": 2-4 CAPS words (curiosity gap or promise), different from the first spoken words.
+{('- Creator notes to respect (first person where natural): ' + context) if context else ''}
+Input JSON:
+{json.dumps(items, ensure_ascii=False)}
+Return ONLY a JSON array: [{{"id": 0, "voiceover_script": "...", "hook_text": "..."}}]
+"""
+    try:
+        resp = _generate(client, model, None, prompt, log, stop)
+        out = _extract_json(resp.text)
+    except InterruptedError:
+        raise
+    except Exception as e:
+        log(f"Atenție: rafinarea scripturilor a eșuat ({e}); folosesc scripturile originale.")
+        return moments
+    done = 0
+    for o in out if isinstance(out, list) else []:
+        try:
+            m = moments[int(o["id"])]
+            script = str(o.get("voiceover_script", "")).strip()
+            if len(script.split()) < 12:
+                continue
+            m["voiceover_script"] = _trim_to_budget(script, _word_budget(m))
+            ht = re.sub(r"[^A-Za-z0-9!?' ]", "", str(o.get("hook_text", ""))).strip().upper()[:40]
+            if 2 <= len(ht.split()) <= 5:
+                m["hook_text"] = ht
+            done += 1
+        except Exception:
+            continue
+    log(f"Scripturi rafinate: {done}/{len(moments)}.")
+    return moments
 
 
 def check_theme_material(client, model, video_file, requirements: str, game: str, log, stop) -> tuple:
@@ -303,51 +413,75 @@ def _collect(client, model, video_file, info, n, game, requirements, used, log, 
 def find_moments(video_path: str, n: int, requirements: str, used_ranges: list,
                  game: str = config.DEFAULT_GAME, log=print, stop=lambda: False, warn=None,
                  context: str = "") -> list:
-    """Alege momentele. Dacă tema cerută lipsește din footage, avertizează utilizatorul și
-    completează clipurile automat, fără temă specifică."""
+    """Alege momentele analizând video-ul pe bucăți (ordine aleatoare, doar cât e nevoie).
+    Dacă tema cerută lipsește din footage, avertizează și completează fără temă."""
+    import math
+    import random
     warn = warn or log
     info = media.probe(video_path)
-    client = genai.Client(api_key=config.load_api_key())
-    video_file = _upload(client, video_path, log, stop)
-    model = _pick_model(client)
+    client = genai.Client(api_key=config.load_api_key(), http_options=types.HttpOptions(
+        timeout=240000, retry_options=types.HttpRetryOptions(attempts=1)))
+    model = _pick_model(client, log)
     log(f"Model Gemini: {model}")
+
+    ranges = media.chunk_ranges(info["duration"])
+    order = list(range(len(ranges)))
+    random.shuffle(order)
+    log(f"Video împărțit în {len(ranges)} bucăți de ~{media.CHUNK_SEC // 60} min; analizez doar cât e necesar.")
+    per_chunk = max(1, math.ceil(n / min(len(ranges), 3)))
+    files = {}
+
+    def chunk_file(ci):
+        if ci not in files:
+            files[ci] = _upload(client, video_path, log, stop, ranges[ci][0], ranges[ci][1])
+        return files[ci]
 
     requirements = requirements.strip()
     moments = []
+    used = list(used_ranges)
+
+    def add_used(ms):
+        for m in ms:
+            used.append(f"{media.fmt_mmss(m['segments'][0][0])}-{media.fmt_mmss(m['segments'][-1][1])}")
+
     if requirements:
-        exists, reason = check_theme_material(client, model, video_file, requirements, game, log, stop)
-        if not exists:
-            msg = (f"Cerința specială „{requirements}” NU a fost găsită în footage.\n"
-                   f"Motiv: {reason or 'Nu există secvențe video relevante'}.\n\n"
+        for ci in order:
+            if len(moments) >= n or stop():
+                break
+            vf = chunk_file(ci)
+            exists, reason = check_theme_material(client, model, vf, requirements, game, log, stop)
+            if not exists:
+                log(f"  bucata {ci + 1}/{len(ranges)}: fără „{requirements}” ({reason[:120]})")
+                continue
+            log(f"✓ Material pentru „{requirements}” în bucata {ci + 1}/{len(ranges)}.")
+            got = _collect(client, model, vf, info, min(per_chunk, n - len(moments)), game, requirements, used,
+                           log, stop, context)
+            for m in got:
+                m["themed"] = True
+            moments += got
+            add_used(got)
+        if not moments:
+            msg = (f"Cerința specială „{requirements}” NU a fost găsită în footage.\n\n"
                    f"Generez automat cele mai bune {n} momente din video, fără cerințe speciale.")
             warn(msg)
             log(f"⚠ {msg}")
-            requirements = ""  # Se trece la generare automată fără temă specifică!
-        else:
-            log(f"✓ Material confirmat pentru „{requirements}” ({reason}).")
+        elif len(moments) < n:
+            warn(f"⚠ S-au găsit doar {len(moments)} din {n} momente cu tema „{requirements}”. "
+                 f"Restul le generez automat, fără temă specifică.")
 
-    if requirements:
-        log(f"Se caută momente cu tema: „{requirements}”...")
-        moments = _collect(client, model, video_file, info, n, game, requirements, used_ranges, log, stop, context)
-        for m in moments:
-            m["themed"] = True
-        if len(moments) < n:
-            if not moments:
-                warn(f"⚠ Deși s-a detectat material, nu s-au putut extrage clipuri complete pentru tema „{requirements}”. "
-                     f"Generez {n} clipuri automat, fără temă specifică.")
-            else:
-                warn(f"⚠ S-au extras doar {len(moments)} din {n} momente cu tema „{requirements}”. "
-                     f"Restul de {n - len(moments)} le generez automat, fără temă specifică.")
-
-    remaining = n - len(moments)
-    if remaining > 0:
-        used = list(used_ranges) + [f"{media.fmt_mmss(m['segments'][0][0])}-{media.fmt_mmss(m['segments'][-1][1])}"
-                                    for m in moments]
-        log(f"Se aleg {remaining} momente automat (cele mai bune din video)...")
-        auto = _collect(client, model, video_file, info, remaining, game, "", used, log, stop, context)
+    for ci in order:
+        remaining = n - len(moments)
+        if remaining <= 0 or stop():
+            break
+        log(f"Se aleg {remaining} momente automat (bucata {ci + 1}/{len(ranges)})...")
+        auto = _collect(client, model, chunk_file(ci), info, min(per_chunk, remaining), game, "", used,
+                        log, stop, context)
         for m in auto:
             m["themed"] = False
         moments += auto
+        add_used(auto)
+
+    moments = polish_scripts(client, model, moments, game, context, log, stop)
 
     # Calibrare fină a cadrelor: snap la cel mai apropiat impact audio (sincronizare ritmică)
     for m in moments:

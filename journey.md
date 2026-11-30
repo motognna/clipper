@@ -54,7 +54,7 @@ clips/
     ├── tts.py             # Motor local Kokoro TTS (dinamică RMS, soft limiter, CTA)
     ├── subs.py            # Generare subtitrări ASS karaoke + pop hook animat
     ├── render.py          # Randare FFmpeg 9:16 (blur, crop 1080x1080, zoom, ducking, loudnorm)
-    ├── analyze.py         # Gemini 2.5/3.0 Flash cu verificare strictă a temei & fallback
+    ├── analyze.py         # Gemini 3.8 / 3.5 Flash cu verificare strictă a temei & fallback automat
     └── pipeline.py        # Coordonatorul multi-thread al procesului
 ```
 
@@ -461,4 +461,96 @@ Sistemul generează acum loturi de Short-uri într-o fracțiune din timpul iniț
      ```
    - **Efectul**: Indiferent dacă utilizatorul, terminalul sau un editor automat rulează `source venv/bin/activate` sau `source .venv/bin/activate`, ambele accesează acum **același mediu unic și complet funcțional** (Python 3.12 cu toate cele 1.3 GB de dependințe). Confuzia a fost complet eliminată fără riscul de a strica compatibilitatea cu vreun editor.
 
+---
+
+## 11. Master Prompt Gemini 3.8 – Audit Arhitectural & Plan de Corecturi
+
+> [!IMPORTANT]
+> Conform directivei din Master Prompt, toate afirmațiile anterioare din acest document (benchmark-uri, estimări de performanță, politici YouTube) sunt considerate **nevalidate** până la proba contrarie prin teste empirice reproductibile. Nicio optimizare sau corecție nu se va baza pe presupuneri.
+
+### 11.1. Obiectivele Master Prompt-ului
+- **Faza 1 – Audit Exhaustiv**: Citirea și verificarea fiecărui fișier (`auto_shorts.py`, `gui.py`, `shorts/*.py`, `requirements.txt`). Identificarea problemelor reale, cu dovadă din cod, severitate, impact și soluție, marcând distinct ce a fost verificat prin execuție directă și ce provine din analiză statică. Fără modificări de cod sursă în această fază.
+- **Faza 2 – Corecturi Secvențiale (A-J)**:
+  - **A. Sincronizare Timeline**: Unificare calcul evenimente în `shorts/timeline.py`; mapare reală `climax_time` în montaj; protecție `fit_segments` împotriva eliminării climaxului.
+  - **B. Bara de progres FFmpeg**: Înlocuirea `drawbox` defect (`t = fill`) cu o metodă animată verificată la `t=0.5`, `D/2`, `D-0.5`.
+  - **C. Robustețe Pipeline**: Izolare erori per clip; scriere atomică a metadatelor în task; curățare `_work` în `finally`; oprire reală a proceselor FFmpeg (`terminate()`) și gestionare `closeEvent` în PySide6.
+  - **D. Gemini API**: Eliminare apel de test inutil; selecție model din config cu fallback pe 404/429/503; `response_schema` (structured output); `VideoMetadata(fps=...)`; parsare robustă timecode; `snap_to_beat` pe ambele capete cu prag strict.
+  - **E. Prompt & Selecție**: Adaptare dinamică (eliminare "PS5 footage" hardcodat); adăugare și validare `MIN_CLIP_SEC`; tăiere surplus distribuită echitabil.
+  - **F. Anti-Halucinație**: Scripting dedicat în a doua trecere pe segmentele decupate (proxy 720p), verificând vizual conținutul înainte de scrierea comentariului.
+  - **G. Subtitrări**: Păstrarea textului fidel din scriptul validat, folosind Whisper doar pentru timestamp-uri (aliniere cuvânt-cu-cuvânt / difflib).
+  - **H. Tipografie & Emoji**: Bundling fonturi Montserrat cu parametru `fontsdir`; eliminare/corectare emoji-uri incompatibile cu libass.
+  - **I. FPS Inteligent**: `OUT_FPS = min(fps_sursa, 60)` pentru a preveni interpolarea redundantă.
+  - **J. Audio**: Filtru `loudnorm` în două treceri / măsurare prealabilă; calibrare gain și `tanh` în `tts.py` pentru eliminarea saturației distorsionate.
+- **Faza 3 – Optimizări**: Reducere apeluri video Gemini, caching anvelopă audio, benchmarking real pe numărul de workeri, teste automate cu pytest pe un video sintetic (lavfi).
+
+---
+
+### 11.2. Descoperiri Critice Validate Empiric în Audit
+
+1. **Bara de Progres FFmpeg este Complet Statică (`shorts/render.py:166`)**:
+   - *Test executat*: Rulat pipeline-ul de randare pe video de test și extras valorile pixelilor pe prima linie la cadre diferite.
+   - *Rezultat*: Lățimea dreptunghiului roșu a fost de 100 pixeli la $t=0.2\text{s}$ și tot 100 pixeli la $t=1.8\text{s}$.
+   - *Cauză*: Filtrul `drawbox` nu evaluează `w` per cadru în timp real, iar parametrul `t=fill` atribuie variabilei `t` grosimea maximă, ceea ce saturează formula `w='iw*t/D'` chiar din primul frame.
+
+2. **Modele Gemini Deprecate și Erori 404 (`shorts/analyze.py:14`)**:
+   - *Test executat*: Interogare API directă cu cheia utilizatorului pe `gemini-2.5-flash` și `gemini-3.8-flash`.
+   - *Rezultat*: `gemini-2.5-flash` returnează **404 NOT_FOUND** (`This model is no longer available to new users. Please update your code to use gemini-3.8-flash`). `gemini-3.8-flash` este modelul curent de producție (cu suport pentru `thinking_config`). `gemini-3.5-flash` funcționează ca fallback stabil.
+   - *Rezolvat*: S-a actualizat lista `MODELS` cu `["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3-flash-preview"]`, eliminând modelele vechi 2.x/2.5. Funcțiile `_pick_model` și `_generate` au primit fallback automat cu detecție 404/503.
+
+3. **Eșecul Glyph-urilor Emoji în libass (`shorts/styles.py:41` / `shorts/subs.py:86`)**:
+   - *Test executat*: Randat un cadru video cu stilul `Teaser` și textul `⚡ WAIT FOR THIS...`.
+   - *Rezultat*: `[Parsed_ass_0] Glyph 0x26A1 not found in font Montserrat Black`. Libass este forțat să caute fonturi generice sau să afișeze dreptunghiuri lipsă.
+
+4. **Sincronizarea Desincronizată a Climaxului (`render.py` vs `subs.py`)**:
+   - `render.py:124` folosește formula arbitrară `D - 4.5`, în timp ce `subs.py:138` folosește `video_dur - 4.8`. Niciunul dintre ele nu mapează poziția reală a `climax_time` returnat de Gemini în montajul cu segmente lipite.
+   - Dacă `fit_segments` scurtează clipul pentru a se potrivi cu vocea, segmentul cu climaxul poate fi șters complet din montaj!
+
+5. **Blocaje la Oprire & Resurse Orfane (`shorts/pipeline.py` & `gui.py`)**:
+   - `subprocess.run` în FFmpeg blochează firul de execuție până la finalizare. Clicul pe butonul „Oprește” din GUI nu întrerupe procesul FFmpeg aflat în derulare.
+   - Nu există handler pentru `closeEvent` în `gui.py`, ceea ce poate lăsa thread-uri și procese copil zombie.
+   - Folderul `_work` nu este curățat dacă generarea eșuează sau este oprită, deoarece `rmtree` nu se află într-un bloc `finally`.
+
+
+
+
+
+## 12. Status actual & plan de finalizare
+
+Vezi **ROADMAP.md** (checklist detaliat, în ordinea execuției) și `upload_youtube.py` (upload automat YouTube Shorts). Din secțiunea 11: A, B, C, D (parțial) sunt deja implementate în cod (timeline.py, progress bar overlay, terminate FFmpeg); E-J și testele rămân – vezi ROADMAP.
+
+---
+
+## 13. 📺 Automatizarea Încărcării pe YouTube & Extragerea Descrierilor din Fișierele `.txt`
+
+### 13.1. Cerința Utilizatorului
+1. Citirea și respectarea recomandărilor scrise de Claude în `journey.md` (evitarea conținutului repetitiv/inautentic, respectarea limitelor de cotă YouTube, optimizarea descrierilor și a retenției).
+2. Crearea unei automatizări complete pentru încărcarea Shorts-urilor generate pe YouTube.
+3. Preluarea automată a fișierului text (`short_N.txt`) aferent fiecărui clip generat și utilizarea conținutului său ca descriere pe YouTube.
+
+### 13.2. Implementare & Decizii Tehnice
+
+1. **Extragerea Directă din Fișierul `.txt` (`upload_youtube.py` -> `build_metadata`)**:
+   - Caută prioritar fișierul `short_{cid}.txt` sau `{basename}.txt` din folderul clipului.
+   - **Titlu**: Prima linie non-goală din `.txt`, completată automat cu `#Shorts` (limitată strict la 100 de caractere conform normelor YouTube).
+   - **Descriere**: Întregul conținut al fișierului `.txt` devine descrierea oficială pe YouTube (asigurând că `#Shorts` este prezent la final și respectând limita de 5000 de caractere). Dacă utilizatorul editează manual fișierul `.txt`, modificările se reflectă fidel pe YouTube!
+   - **Tag-uri**: Extrase automat din hashtag-urile `#tag` prezente în fișierul `.txt`, plus tag-urile din `meta_{cid}.json`.
+
+2. **Funcționalități Avansate de Upload (`upload_youtube.py`)**:
+   - **CLI flexibil**: Suportă încărcarea unui folder întreg (`--dir`), a unui singur fișier (`--file`), simulare (`--dry-run`), și programare automată (`--schedule-start "YYYY-MM-DD HH:MM"` + `--every-hours 8`).
+   - **Mod Continuu (Watch/Daemon)**: Opțiunea `--watch` monitorizează folderul de export și încarcă automat orice clip nou imediat ce randarea sa este finalizată.
+   - **Evitarea duplicatelor**: Registru persistent în `cache/youtube_uploaded.json` care mapează căile absolute ale fișierelor la ID-ul video-ului de pe YouTube.
+   - **Protecție Cotă**: Limită implicită de 6 clipuri/zi pentru a nu depăși cota gratuită de 10.000 unități YouTube API.
+
+3. **Integrare Completă în Interfața Grafică (`gui.py`)**:
+   - **Panou dedicat YouTube**:
+     - Buton **▶ Urcă pe YouTube** (roșu): inițiază încărcarea asincronă a clipurilor din folderul activ.
+     - Selector **Vizibilitate**: `Privat (recomandat)`, `Nelistat`, `Public`.
+     - Checkbox **Auto-upload la final**: dacă este bifat, imediat ce generarea shorts-urilor s-a terminat cu succes, aplicația lansează automat încărcarea lor pe YouTube!
+     - Buton **Simulare (Dry-Run)**: testează dacă titlurile și descrierile sunt extrase corect din fișierele `.txt` fără a consuma cotă YouTube.
+   - **Execuție non-blocantă**: `UploadWorker` rulează pe un fir de execuție separat (`QThread`), transmițând log-uri în timp real și permițând oprirea sigură prin butonul `Oprește`.
+   - **Verificare prietenoasă**: Dacă lipsește `client_secret.json`, utilizatorul primește un dialog clar cu instrucțiunile de configurare.
+
+4. **Documentație Dedicată**:
+   - Creat ghidul pas cu pas `YOUTUBE_SETUP.md` pentru configurarea `client_secret.json` pe Google Cloud Console.
+   - Adăugat `client_secret.json` în `.gitignore` pentru protecția secretelor.
 

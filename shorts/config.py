@@ -18,7 +18,7 @@ OUT_W, OUT_H = 1080, 1920
 OUT_FPS = 60
 CRF = 18
 X264_PRESET = "veryfast"
-RENDER_WORKERS = 3
+RENDER_WORKERS = 2
 
 # --- Voce (Kokoro, local) ---
 VOICES = ["af_bella", "af_sarah", "af_nicole", "af_heart", "af_nova", "af_sky", "af_jessica"]

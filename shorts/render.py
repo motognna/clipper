@@ -3,8 +3,22 @@ import glob
 import os
 import random
 import subprocess
+import threading
 
-from . import config, media, sfx, styles
+from . import config, media, sfx, styles, timeline as timeline_mod
+
+_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+
+def kill_active_renders():
+    """Oprește forțat toate procesele FFmpeg de randare active (apelată la Stop sau închidere GUI)."""
+    with _PROCS_LOCK:
+        for p in list(_ACTIVE_PROCS):
+            try:
+                p.terminate()
+            except Exception:
+                pass
 
 FG_SIZE = 1080            # gameplay-ul se afișează pătrat 1080x1080 (crop central, mult mai mare decât 16:9)
 FG_Y = 420                # poziția pe verticală (sub zona de titlu, deasupra zonei UI a platformei)
@@ -25,32 +39,8 @@ def _has_audio(path: str) -> bool:
     return "audio" in out
 
 
-def fit_segments(segments: list, voice_dur: float, video_dur: float) -> list:
-    """Potrivește durata clipului cu vocea: clipul se termină la ~0.5s după ultima silabă (CTA-ul),
-    deci nu rămâne niciodată o coadă fără voiceover. Dacă vocea e mai lungă, se extinde ultimul segment."""
-    segs = [list(s) for s in segments]
-    target = voice_dur + 0.5
-    total = sum(b - a for a, b in segs)
-    if total < target:          # extinde ultimul segment (apoi înapoi, dacă s-a ajuns la finalul sursei)
-        a, b = segs[-1]
-        grow = target - total
-        b2 = min(video_dur, b + grow)
-        grow -= b2 - b
-        a2 = max(0.0, a - grow) if grow > 0 else a
-        segs[-1] = [a2, b2]
-    elif total > target:        # taie surplusul de la final
-        excess = total - target
-        while excess > 0.01:
-            a, b = segs[-1]
-            if b - a - excess >= 2.0 or len(segs) == 1:
-                segs[-1] = [a, max(a + 2.0, b - excess)]
-                break
-            excess -= b - a      # segmentul întreg iese din montaj
-            segs.pop()
-            if excess < 0:       # am tăiat prea mult -> prelungim noul ultim segment
-                segs[-1][1] = min(video_dur, segs[-1][1] - excess)
-                break
-    return segs
+# Delegat către modulul unificat timeline
+fit_segments = timeline_mod.fit_segments
 
 
 
@@ -67,19 +57,19 @@ def _esc_path(p: str) -> str:
 
 def render_short(src: str, segments: list, voice_wav: str, ass_path: str, out_path: str,
                  music: str = "", log=print, style: dict = None,
-                 teaser_seg: list = None, climax_time: float = None) -> tuple:
+                 teaser_seg: list = None, climax_time: float = None,
+                 timeline=None) -> tuple:
     style = style or styles.STYLES[0]
     info = media.probe(src)
     voice_dur = media.audio_duration(voice_wav)
 
-    # Dacă avem teaser la început, durata poveștii principale este adaptată corespunzător
-    teaser_dur = round(teaser_seg[1] - teaser_seg[0], 3) if teaser_seg else 0.0
-    story_voice_dur = max(10.0, voice_dur - teaser_dur) if teaser_dur > 0 else voice_dur
-    fit_segs = fit_segments(segments, story_voice_dur, info["duration"])
+    if timeline is None:
+        timeline = timeline_mod.build_timeline(segments, voice_dur, info["duration"],
+                                               teaser_seg=teaser_seg, climax_time=climax_time)
 
-    all_segs = ([teaser_seg] if teaser_seg else []) + fit_segs
-    durs = [b - a for a, b in all_segs]
-    D = sum(durs)
+    all_segs = timeline.all_segs
+    durs = [round(b - a, 3) for a, b in all_segs]
+    D = timeline.duration
     has_audio = _has_audio(src)
 
     # momente de impact: cut-uri + peak-uri audio
@@ -113,25 +103,21 @@ def render_short(src: str, segments: list, voice_wav: str, ass_path: str, out_pa
         cmd += ["-stream_loop", "-1", "-ss", f"{off:.2f}", "-t", f"{D + 1:.2f}", "-i", music]
         music_idx = k + 1
 
-    # efecte sonore: pop-uri multiple (hook, mid, climax), whoosh la fiecare cut, și teaser stinger
-    whooshes, c = [], 0.0
-    for d in durs[:-1]:
-        c += d
-        whooshes.append(c - 0.05)
-
-    hook_pop_at = teaser_dur + 0.05
-    mid_pop_at = teaser_dur + (D - teaser_dur) * 0.42 if D > 14.0 else 0.0
-    climax_pop_at = max(teaser_dur + 8.0, D - 4.5) if D > 16.0 else 0.0
+    # efecte sonore sincronizate din timeline
+    whooshes = timeline.whooshes
+    hook_pop_at = timeline.hook_pop_at
+    mid_pop_at = timeline.mid_pop_at
+    climax_pop_at = timeline.climax_pop_at
 
     extra_pops = []
-    if mid_pop_at > hook_pop_at + 2.0:
+    if mid_pop_at > hook_pop_at + 1.8:
         extra_pops.append((mid_pop_at, "mid"))
-    if climax_pop_at > mid_pop_at + 2.0:
+    if climax_pop_at > 0.0 and climax_pop_at != mid_pop_at:
         extra_pops.append((climax_pop_at, "climax"))
 
     sfx_wav = os.path.splitext(out_path)[0] + "_sfx.wav"
     sfx.make_track(sfx_wav, D, pop_at=hook_pop_at, whoosh_at=whooshes,
-                   teaser_dur=teaser_dur, climax_at=climax_pop_at, extra_pops=extra_pops)
+                   teaser_dur=timeline.teaser_dur, climax_at=climax_pop_at, extra_pops=extra_pops)
     sfx_idx = (music_idx if music_idx is not None else k) + 1
     cmd += ["-i", sfx_wav]
 
@@ -153,7 +139,7 @@ def render_short(src: str, segments: list, voice_wav: str, ass_path: str, out_pa
              f"scale={config.OUT_W}:{config.OUT_H}:flags=bilinear,eq=brightness=-0.14:saturation=1.2[bg]")
     z = _zoom_expr(D, pulses, style["zoom"], style["punch"])
     f.append(
-        f"[vf]crop=ih:ih,scale=w='{FG_SIZE}*({z})':h='{FG_SIZE}*({z})':eval=frame:flags=bilinear,"
+        f"[vf]crop='min(iw,ih)':'min(iw,ih)',scale=w='{FG_SIZE}*({z})':h='{FG_SIZE}*({z})':eval=frame:flags=bilinear,"
         f"crop={FG_SIZE}:{FG_SIZE},unsharp=3:3:0.8:3:3:0.0,eq=contrast=1.08:saturation=1.18:gamma=0.98,"
         f"vignette=PI/6:eval=init[fg]"
     )
@@ -162,10 +148,10 @@ def render_short(src: str, segments: list, voice_wav: str, ass_path: str, out_pa
         f"[bg][fg]overlay=(W-w)/2:{FG_Y}:shortest=1,"
         f"drawbox=x=0:y={FG_Y - 6}:w=iw:h=6:color={acc}@0.9:t=fill,"
         f"drawbox=x=0:y={FG_Y + FG_SIZE}:w=iw:h=6:color={acc}@0.9:t=fill,"
-        f"ass='{_esc_path(ass_path)}',"
-        f"drawbox=x=0:y={config.OUT_H - 16}:w='iw*t/{D:.3f}':h=16:color={acc}@0.95:t=fill,"
-        f"format=yuv420p[vout]"
+        f"ass='{_esc_path(ass_path)}'[vsub]"
     )
+    f.append(f"color=c={acc}@0.95:s={config.OUT_W}x16:r={config.OUT_FPS}:d={D:.3f}[pbar]")
+    f.append(f"[vsub][pbar]overlay=x='-w+w*(t/{D:.3f})':y={config.OUT_H - 16}:eval=frame,format=yuv420p[vout]")
 
     # --- audio ---
     nkeys = 2 if music_idx is not None else 1
@@ -195,11 +181,21 @@ def render_short(src: str, segments: list, voice_wav: str, ass_path: str, out_pa
             "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", str(config.OUT_FPS),
             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out_path]
 
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
     try:
-        os.remove(sfx_wav)
-    except Exception:
-        pass
-    if r.returncode != 0:
-        raise RuntimeError("Randarea FFmpeg a eșuat:\n" + r.stderr[-2500:])
+        stdout, stderr = proc.communicate()
+    finally:
+        with _PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+        try:
+            os.remove(sfx_wav)
+        except Exception:
+            pass
+
+    if proc.returncode != 0:
+        if proc.returncode in (-15, -9) or "SIGTERM" in (stderr or "") or "SIGKILL" in (stderr or ""):
+            raise InterruptedError("Randare oprită de utilizator.")
+        raise RuntimeError("Randarea FFmpeg a eșuat:\n" + (stderr or "")[-2500:])
     return D, all_segs

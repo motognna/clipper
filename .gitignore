@@ -1,24 +1,113 @@
-# Chei API
+# ==========================================
+# Chei API, Secrete & Credențiale Private
+# ==========================================
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.cer
+*.crt
 api_key.txt
+client_secret*.json
+credentials*.json
+*token*.json
+token.pickle
+settings.json
 
-# Medii virtuale & cache Python
+# ==========================================
+# Medii Virtuale Python
+# ==========================================
+.venv
 .venv/
 venv/
 ENV/
+env/
+env.bak/
+venv.bak/
+
+# ==========================================
+# Cache Python, Bytecode & Build Artifacts
+# ==========================================
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.pytest_cache/
+.coverage
+htmlcov/
 
-# Fișiere mari / generate / locale
-models/
+# ==========================================
+# Modele AI locale & Cache procesare
+# ==========================================
+models/*.onnx
+models/*.bin
+models/*.pt
+models/*.safetensors
+!models/README.md
 cache/
-music/*
-!music/README.md
-settings.json
 output_shorts/
-gameplay*.mp4
+surse_video/
+v2_clips/
+
+# ==========================================
+# Fișiere Video, Audio & Subtitrări Locale
+# ==========================================
 *.mp4
+*.webm
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wmv
+*.m4v
 *.mp3
 *.wav
+*.flac
+*.aac
+*.ogg
+*.m4a
+*.wma
 *.ass
+*.srt
+music/*
+!music/README.md
+!music/.gitkeep
+
+# ==========================================
+# Configurații IDE & Fișiere Sistem / OS
+# ==========================================
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+.idea/
+.vscode/
+*.sublime-workspace
+*.sublime-project
+*~
+*.swp
+*.swo
+
+# ==========================================
+# Log-uri
+# ==========================================
+*.log
+

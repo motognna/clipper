@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -10,11 +11,20 @@ from . import config
 
 
 def parse_seconds(ts) -> float:
-    parts = [float(p) for p in str(ts).strip().split(":")]
-    sec = 0.0
-    for p in parts:
-        sec = sec * 60 + p
-    return sec
+    """Parsează robust un timecode în secunde float (suportă HH:MM:SS.mmm, MM:SS, SS.mmm sau float/int)."""
+    if ts is None:
+        return 0.0
+    clean = re.sub(r"[^\d:.]", "", str(ts).strip())
+    if not clean:
+        return 0.0
+    try:
+        parts = [float(p) for p in clean.split(":") if p]
+        sec = 0.0
+        for p in parts:
+            sec = sec * 60.0 + p
+        return max(0.0, sec)
+    except Exception:
+        return 0.0
 
 
 def fmt_mmss(sec: float) -> str:
@@ -25,18 +35,38 @@ def fmt_mmss(sec: float) -> str:
 def probe(path: str) -> dict:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,r_frame_rate:format=duration",
+         "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,duration:format=duration",
          "-of", "json", path],
         capture_output=True, text=True, check=True).stdout
     data = json.loads(out)
     st = data["streams"][0]
-    num, den = st["r_frame_rate"].split("/")
-    return {
-        "width": int(st["width"]),
-        "height": int(st["height"]),
-        "fps": float(num) / float(den or 1),
-        "duration": float(data["format"]["duration"]),
-    }
+    fps = 30.0
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            num, den = st[key].split("/")
+            v = float(num) / float(den)
+            if 1.0 <= v <= 240.0:
+                fps = v
+                break
+        except Exception:
+            pass
+    dur = None
+    for src in (data.get("format", {}).get("duration"), st.get("duration")):
+        try:
+            if src and float(src) > 0:
+                dur = float(src)
+                break
+        except Exception:
+            pass
+    if dur is None:   # webm înregistrat live: fără durată în header -> numărăm pachetele
+        pk = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                             "-read_intervals", "%+#1", "-of", "csv=p=0", "-sseof", "-3", path],
+                            capture_output=True, text=True)
+        try:
+            dur = float(pk.stdout.strip().splitlines()[-1].strip(","))
+        except Exception:
+            raise RuntimeError("Nu pot determina durata video-ului.")
+    return {"width": int(st["width"]), "height": int(st["height"]), "fps": fps, "duration": dur}
 
 
 def audio_duration(path: str) -> float:
@@ -68,6 +98,44 @@ def make_proxy(video_path: str, log=print) -> str:
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("Crearea proxy-ului a eșuat:\n" + r.stderr)
+    os.replace(tmp, proxy)
+    return proxy
+
+
+CHUNK_SEC = 420   # un videoclip lung se analizează pe bucăți de 7 min (limite tokens/minut + decodare 4K lentă)
+
+
+def chunk_ranges(duration: float, chunk: int = CHUNK_SEC) -> list:
+    """[(start, length), ...]; ultima bucată prea scurtă (<90s) se lipește de precedenta."""
+    out, t = [], 0.0
+    while t < duration:
+        out.append([t, min(chunk, duration - t)])
+        t += chunk
+    if len(out) > 1 and out[-1][1] < 90:
+        last = out.pop()
+        out[-1][1] += last[1]
+    return [(a, b) for a, b in out]
+
+
+def make_proxy_chunk(video_path: str, start: float, length: float, log=print, stop=lambda: False) -> str:
+    """Proxy 480p pentru O bucată [start, start+length], cu timecode vizual ABSOLUT (offset = start).
+    Seek rapid înaintea -i => se decodează doar bucata, nu tot fișierul (esențial pentru webm/4K de ore)."""
+    proxy = os.path.join(config.CACHE_DIR, f"proxy_{video_key(video_path)}_{int(start)}.mp4")
+    if os.path.exists(proxy) and os.path.getsize(proxy) > 1000:
+        return proxy
+    tmp = proxy + ".part.mp4"
+    vf = (f"scale=-2:480:flags=fast_bilinear,fps=2,drawtext=text='%{{pts\\:hms\\:{start:.3f}}}':x=16:y=16:"
+          f"fontcolor=white:box=1:boxcolor=black@0.85:fontsize=26")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{length:.3f}",
+           "-i", video_path, "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+           "-c:a", "aac", "-b:a", "48k", "-ac", "1", "-f", "mp4", tmp]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("Crearea proxy-ului a eșuat:\n" + r.stderr[-1500:])
     os.replace(tmp, proxy)
     return proxy
 

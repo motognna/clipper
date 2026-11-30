@@ -49,9 +49,14 @@ def _chunks(words, max_words=3, max_chars=17):
 def build_ass(audio_path: str, hook_text: str, ass_path: str, video_dur: float,
               style: dict = None, pop_text: str = "WAIT!",
               mid_pop: str = "", climax_pop: str = "",
-              teaser_active: bool = False, teaser_dur: float = 0.0, teaser_badge: str = ""):
+              teaser_active: bool = False, teaser_dur: float = 0.0, teaser_badge: str = "",
+              timeline=None):
     style = style or styles.STYLES[0]
     accent = style["accent_ass"]
+    if timeline is not None:
+        video_dur = timeline.duration
+        teaser_active = timeline.teaser_active
+        teaser_dur = timeline.teaser_dur
     teaser_badge = teaser_badge or (styles.TEASER_BADGES[0] if teaser_active else "")
     segments, _ = get_whisper().transcribe(audio_path, word_timestamps=True, language="en", beam_size=1)
     words = []
@@ -107,7 +112,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     # 3. Pop #1: Hook Exclamație (la deschiderea poveștii)
     pop1 = re.sub(r"[{}\\]", "", pop_text).upper().strip() or "WAIT!"
-    p1_start = hook_start + 0.05
+    p1_start = timeline.hook_pop_at if timeline else (hook_start + 0.05)
     p1_end = min(video_dur, p1_start + 1.65)
     x1, y1, rot1 = style["pop_x"], style["pop_y"], style["pop_rot"]
     lines.append(
@@ -118,10 +123,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     )
 
     # 4. Pop #2: Mid-tension Pop (la ~42% din durată)
-    if mid_pop and video_dur > 14.0:
-        p2_start = max(p1_end + 1.5, hook_start + (video_dur - hook_start) * 0.42)
+    p2_start = timeline.mid_pop_at if timeline else (max(p1_end + 1.5, hook_start + (video_dur - hook_start) * 0.42) if (mid_pop and video_dur > 14.0) else 0.0)
+    if mid_pop and p2_start > 0.0:
         p2_end = min(video_dur - 3.5, p2_start + 1.35)
-        if p2_end > p2_start + 0.6:
+        if p2_end > p2_start + 0.4:
             pop2 = re.sub(r"[{}\\]", "", mid_pop).upper().strip()
             x2 = style.get("mid_x", 220)
             y2 = style.get("mid_y", 600)
@@ -133,11 +138,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 + rf"\t(260,330,\frz{rot2 - 3})\t(330,400,\frz{rot2})" + "}" + pop2 + "\n"
             )
 
-    # 5. Pop #3: Climax Payoff Pop (la momentul culminant, ~80% din durată)
-    if climax_pop and video_dur > 16.0:
-        p3_start = max(hook_start + 8.0, video_dur - 4.8)
-        p3_end = min(video_dur - 0.5, p3_start + 1.5)
-        if p3_end > p3_start + 0.6:
+    # 5. Pop #3: Climax Payoff Pop (la momentul culminant REAL mapat)
+    p3_start = timeline.climax_pop_at if timeline else (max(hook_start + 8.0, video_dur - 4.8) if (climax_pop and video_dur > 16.0) else 0.0)
+    if climax_pop and p3_start > 0.0:
+        p3_end = min(video_dur - 0.2, p3_start + 1.5)
+        if p3_end > p3_start + 0.4:
             pop3 = re.sub(r"[{}\\]", "", climax_pop).upper().strip()
             x3 = style.get("climax_x", 540)
             y3 = style.get("climax_y", 500)

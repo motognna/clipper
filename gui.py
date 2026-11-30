@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
                                QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
-from shorts import config, media, pipeline
+from shorts import config, media, pipeline, render
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts")
 
@@ -23,6 +23,10 @@ QPushButton { background: #2a3045; border: none; border-radius: 8px; padding: 9p
 QPushButton:hover { background: #353d58; }
 QPushButton#start { background: #f5c400; color: #14161c; font-weight: bold; font-size: 15px; }
 QPushButton#start:hover { background: #ffd633; }
+QPushButton#yt_upload { background: #cc0000; color: #ffffff; font-weight: bold; }
+QPushButton#yt_upload:hover { background: #e60000; }
+QPushButton#yt_dry { background: #252a3a; color: #c0c6d8; }
+QPushButton#yt_dry:hover { background: #32384e; }
 QPushButton:disabled { background: #22252f; color: #666; }
 QProgressBar { border: 1px solid #2c3040; border-radius: 6px; text-align: center; background: #1d2029; }
 QProgressBar::chunk { background: #f5c400; border-radius: 5px; }
@@ -100,6 +104,7 @@ class Worker(QThread):
         super().__init__()
         self.args = (video, n, req, game, music, voice, context, use_teaser)
         self._stop = False
+        self.generated_clips = []
 
     def stop(self):
         self._stop = True
@@ -110,11 +115,46 @@ class Worker(QThread):
             res = pipeline.run(video, n, req, game, music, voice, log=self.log.emit,
                                progress=lambda d, t: self.progress.emit(d, t), stop=lambda: self._stop,
                                warn=self.warn.emit, context=context, use_teaser=use_teaser)
+            self.generated_clips = res or []
             self.done.emit(True, f"Gata! {len(res)} clipuri generate în {config.OUTPUT_DIR}")
         except InterruptedError:
             self.done.emit(False, "Oprit de utilizator.")
         except Exception as e:
             self.done.emit(False, f"Eroare: {e}")
+
+
+class UploadWorker(QThread):
+    log = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, target, privacy="private", dry_run=False, limit=6):
+        super().__init__()
+        self.target = target
+        self.privacy = privacy
+        self.dry_run = dry_run
+        self.limit = limit
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            import upload_youtube
+            res = upload_youtube.upload_batch(
+                self.target,
+                privacy=self.privacy,
+                limit=self.limit,
+                dry_run=self.dry_run,
+                log=self.log.emit,
+                stop=lambda: self._stop
+            )
+            mode_str = "simulată" if self.dry_run else "finalizată"
+            self.done.emit(True, f"Încărcare {mode_str}: {len(res)} clipuri procesate.")
+        except InterruptedError:
+            self.done.emit(False, "Încărcare oprită de utilizator.")
+        except Exception as e:
+            self.done.emit(False, f"Eroare YouTube: {e}")
 
 
 class MainWindow(QMainWindow):
@@ -124,6 +164,7 @@ class MainWindow(QMainWindow):
         self.resize(780, 810)
         self.video = ""
         self.worker = None
+        self.upload_worker = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -197,6 +238,33 @@ class MainWindow(QMainWindow):
         btns.addWidget(self.stop, 1)
         root.addLayout(btns)
 
+        yt_row = QHBoxLayout()
+        yt_lbl = QLabel("YouTube:")
+        yt_lbl.setStyleSheet("font-weight: bold; color: #ff5555;")
+        yt_row.addWidget(yt_lbl)
+
+        self.yt_privacy = QComboBox()
+        self.yt_privacy.addItems(["Privat (recomandat)", "Nelistat", "Public"])
+        yt_row.addWidget(self.yt_privacy)
+
+        self.auto_upload = QCheckBox("Auto-upload la final")
+        self.auto_upload.setToolTip("Încarcă automat pe YouTube shorts-urile generate imediat ce sunt gata")
+        yt_row.addWidget(self.auto_upload)
+
+        self.yt_upload_btn = QPushButton("▶ Urcă pe YouTube")
+        self.yt_upload_btn.setObjectName("yt_upload")
+        self.yt_upload_btn.setToolTip("Încarcă pe YouTube clipurile din folderul curent folosind descrierile din fișierele .txt")
+        self.yt_upload_btn.clicked.connect(lambda: self.start_youtube_upload(dry_run=False))
+        yt_row.addWidget(self.yt_upload_btn, 2)
+
+        self.yt_dry_btn = QPushButton("Simulare (Dry-Run)")
+        self.yt_dry_btn.setObjectName("yt_dry")
+        self.yt_dry_btn.setToolTip("Verifică titlurile și descrierile extrase din fișierele .txt fără a consuma din cota zilnică YouTube")
+        self.yt_dry_btn.clicked.connect(lambda: self.start_youtube_upload(dry_run=True))
+        yt_row.addWidget(self.yt_dry_btn, 1)
+
+        root.addLayout(yt_row)
+
         self.bar = QProgressBar()
         self.bar.setValue(0)
         root.addWidget(self.bar)
@@ -218,6 +286,8 @@ class MainWindow(QMainWindow):
         self.game.setText(s.get("game", config.DEFAULT_GAME))
         self.music.setChecked(bool(s.get("music", True)))
         self.teaser.setChecked(bool(s.get("teaser", True)))
+        self.yt_privacy.setCurrentText(s.get("yt_privacy", "Privat (recomandat)"))
+        self.auto_upload.setChecked(bool(s.get("auto_upload", False)))
         self.req.setText(s.get("requirements", ""))
         self.context.setText(s.get("context", ""))
         v = s.get("voice", config.KOKORO_VOICE)
@@ -239,7 +309,9 @@ class MainWindow(QMainWindow):
                        "teaser": self.teaser.isChecked(),
                        "voice": self.voice.currentText(), "output_dir": config.OUTPUT_DIR,
                        "video": self.video, "requirements": self.req.text(),
-                       "context": self.context.text()}, f)
+                       "context": self.context.text(),
+                       "yt_privacy": self.yt_privacy.currentText(),
+                       "auto_upload": self.auto_upload.isChecked()}, f)
 
     def _refresh_out_label(self):
         rel = os.path.relpath(config.OUTPUT_DIR, config.BASE_DIR)
@@ -280,10 +352,15 @@ class MainWindow(QMainWindow):
         if not self.video:
             QMessageBox.information(self, "Alege video", "Alege mai întâi video-ul sursă.")
             return
+        if self.upload_worker and self.upload_worker.isRunning():
+            QMessageBox.information(self, "Încărcare în curs", "Așteaptă finalizarea încărcării YouTube.")
+            return
         self._save_settings()
         self.logbox.clear()
         self.bar.setValue(0)
         self.start.setEnabled(False)
+        self.yt_upload_btn.setEnabled(False)
+        self.yt_dry_btn.setEnabled(False)
         self.stop.setEnabled(True)
         self.worker = Worker(self.video, self.n.value(), self.req.text().strip(),
                              self.game.text().strip() or config.DEFAULT_GAME, self.music.isChecked(),
@@ -295,10 +372,63 @@ class MainWindow(QMainWindow):
         self.worker.done.connect(self.on_done)
         self.worker.start()
 
+    def start_youtube_upload(self, dry_run=False, target_files=None):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "Rulare în curs", "Așteaptă finalizarea generării clipurilor.")
+            return
+        if self.upload_worker and self.upload_worker.isRunning():
+            QMessageBox.information(self, "Încărcare în curs", "O încărcare YouTube este deja în desfășurare.")
+            return
+
+        import upload_youtube
+        if not dry_run:
+            ok, msg = upload_youtube.check_client_secret()
+            if not ok:
+                QMessageBox.information(self, "Configurare YouTube API necesară", msg)
+                return
+
+        self._save_settings()
+        self.start.setEnabled(False)
+        self.yt_upload_btn.setEnabled(False)
+        self.yt_dry_btn.setEnabled(False)
+        self.stop.setEnabled(True)
+
+        target = target_files or config.OUTPUT_DIR
+        priv_map = {"Privat (recomandat)": "private", "Nelistat": "unlisted", "Public": "public"}
+        priv = priv_map.get(self.yt_privacy.currentText(), "private")
+
+        mode_desc = "simulare dry-run" if dry_run else f"vizibilitate '{priv}'"
+        self.log(f"\n[YouTube] Inițiere încărcare ({mode_desc})...")
+        self.upload_worker = UploadWorker(target, privacy=priv, dry_run=dry_run)
+        self.upload_worker.log.connect(self.log)
+        self.upload_worker.done.connect(self.on_upload_done)
+        self.upload_worker.start()
+
+    def on_upload_done(self, ok: bool, msg: str):
+        self.log("\n[YouTube] " + msg)
+        self.start.setEnabled(True)
+        self.yt_upload_btn.setEnabled(True)
+        self.yt_dry_btn.setEnabled(True)
+        self.stop.setEnabled(False)
+
     def stop_run(self):
-        if self.worker:
-            self.log("Se oprește după pasul curent...")
+        if self.worker and self.worker.isRunning():
+            self.log("Se oprește procesarea și se termină randările active...")
             self.worker.stop()
+            render.kill_active_renders()
+        if self.upload_worker and self.upload_worker.isRunning():
+            self.log("Se oprește încărcarea YouTube...")
+            self.upload_worker.stop()
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.stop()
+            render.kill_active_renders()
+            self.worker.wait(1500)
+        if self.upload_worker and self.upload_worker.isRunning():
+            self.upload_worker.stop()
+            self.upload_worker.wait(1500)
+        event.accept()
 
     def on_warn(self, msg: str):
         self.log(msg)
@@ -312,9 +442,16 @@ class MainWindow(QMainWindow):
     def on_done(self, ok, msg):
         self.log("\n" + msg)
         self.start.setEnabled(True)
+        self.yt_upload_btn.setEnabled(True)
+        self.yt_dry_btn.setEnabled(True)
         self.stop.setEnabled(False)
         if ok:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(config.OUTPUT_DIR))
+            generated = getattr(self.worker, "generated_clips", None)
+            if self.auto_upload.isChecked() and generated:
+                self.log("\n[Auto-Upload] Încărcare automată pe YouTube activată. Încep încărcarea...")
+                self.start_youtube_upload(dry_run=False, target_files=generated)
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(config.OUTPUT_DIR))
 
 
 def main():

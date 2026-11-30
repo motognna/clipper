@@ -85,6 +85,13 @@ def synthesize(text: str, out_wav: str, voice: str = config.KOKORO_VOICE, add_ct
         is_cta = add_cta and i == len(sentences) - 1
         speed = config.CTA_SPEED if is_cta else (config.HOOK_SPEED if i == 0 else config.BODY_SPEED)
         speed += 0.0 if is_cta else (config.EXCLAIM_BOOST if s.endswith("!") else 0.0)
+        is_payoff = add_cta and i == len(sentences) - 2 and len(sentences) > 3
+        if is_payoff:
+            speed = 0.97                       # punchline-ul mai apăsat, cu greutate
+        elif not is_cta and i > 0 and len(s.split()) <= 4:
+            speed = min(speed, 1.0)            # frazele scurte "izbesc" mai bine rostite relaxat
+        elif not is_cta and i > 0 and s.endswith("?"):
+            speed = min(speed, 1.02)
         samples, sr = kokoro.create(s, voice=voice, speed=speed, lang="en-us")
         samples = _trim(np.asarray(samples, dtype=np.float32), sr)
         rms = float(np.sqrt(np.mean(samples ** 2))) or 1.0
@@ -99,6 +106,10 @@ def synthesize(text: str, out_wav: str, voice: str = config.KOKORO_VOICE, add_ct
         if i < len(sentences) - 1:
             # Pauză scurtă și percutantă după exclamația inițială
             gap = 0.16 if is_opening_exclaim else (config.HOOK_GAP if i == 0 else config.SENTENCE_GAP)
+            if i == len(sentences) - 3 and len(sentences) > 3:
+                gap = 0.34                     # respirație dramatică înainte de payoff
+            elif i == len(sentences) - 2 and add_cta:
+                gap = 0.28                     # pauză după punchline, înainte de CTA
             chunks.append(np.zeros(int(gap * sr), dtype=np.float32))
 
     lead = np.zeros(int(lead_sec * sr), dtype=np.float32)
